@@ -89,6 +89,9 @@ static void update_gfn_track(struct kvm_memory_slot *slot, gfn_t gfn,
 {
 	int index, val;
 
+	if (WARN_ON(!slot || gfn < slot->base_gfn || gfn >= slot->base_gfn + slot->npages))
+		return;
+
 	index = gfn_to_index(gfn, slot->base_gfn, PG_LEVEL_4K);
 
 	val = slot->arch.gfn_track[mode][index];
@@ -184,6 +187,9 @@ bool kvm_slot_page_track_is_active(struct kvm *kvm,
 		return false;
 
 	if (!slot)
+		return false;
+
+	if (gfn < slot->base_gfn || gfn >= slot->base_gfn + slot->npages)
 		return false;
 
 	if (mode == KVM_PAGE_TRACK_WRITE &&

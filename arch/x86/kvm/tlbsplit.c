@@ -470,7 +470,7 @@ int split_tlb_activatepage(struct kvm_vcpu *vcpu, gva_t gva, ulong cr3) {
 		printk(KERN_WARNING "split:tlb_activatepage page not foundcr3:0x%lx gva:0x%lx translated gpa:0x%llx vm:%x\n",cr3,gva,gpa, vcpu->kvm->splitpages->vmcounter);
 		return 0;
 	}
-	printk(KERN_INFO "split_tlb_activatepage found page cr3:0x%lx gva:0x%lx gpa:0x%llx page_gpa:0x%llx vm:%x\n",cr3,gva,gpa,page->gpa, vcpu->kvm->splitpages->vmcounter);
+	printk_ratelimited(KERN_INFO "split_tlb_activatepage found page cr3:0x%lx gva:0x%lx gpa:0x%llx page_gpa:0x%llx vm:%x\n",cr3,gva,gpa,page->gpa, vcpu->kvm->splitpages->vmcounter);
 	spin_lock(&vcpu->kvm->splitpages->track_lock);
 	if (page->gpa != (gpa&PAGE_MASK)) {
 		old_gpa = page->gpa;
@@ -502,7 +502,7 @@ int split_tlb_activatepage(struct kvm_vcpu *vcpu, gva_t gva, ulong cr3) {
 		kvm_flush_remote_tlbs(vcpu->kvm);
 		result = 1;
 	} else {
-		printk(KERN_INFO "split_tlb_activatepage: spte not found 0x%llx, hook will arm on next access vm:%x\n",gpa, vcpu->kvm->splitpages->vmcounter);
+		printk_ratelimited(KERN_INFO "split_tlb_activatepage: spte not found 0x%llx, hook will arm on next access vm:%x\n",gpa, vcpu->kvm->splitpages->vmcounter);
 		result = 1;
 	}
 	write_unlock(&vcpu->kvm->mmu_lock);
@@ -1148,10 +1148,10 @@ int isPageSplit(struct kvm_vcpu *vcpu, gva_t addr, ulong cr3) {
 		
 		/* If the hook was soft-suspended by a zap, it needs healing. */
 		if (!page->active) {
-			printk(KERN_INFO "isPageSplit: auto-healing for inactive/suspended hook on gva=%lx vm:%x\n", addr, vcpu->kvm->splitpages->vmcounter);
+			printk_ratelimited(KERN_INFO "isPageSplit: auto-healing for inactive/suspended hook on gva=%lx vm:%x\n", addr, vcpu->kvm->splitpages->vmcounter);
 			needs_healing = true;
 		} else if (page->gpa != (addr_gpa & PAGE_MASK)) {
-			printk(KERN_INFO "isPageSplit: auto-healing for GPA relocation gva=%lx (old gpa=0x%llx, new gpa=0x%llx, active=%d) vm:%x\n",
+			printk_ratelimited(KERN_INFO "isPageSplit: auto-healing for GPA relocation gva=%lx (old gpa=0x%llx, new gpa=0x%llx, active=%d) vm:%x\n",
 			       addr, page->gpa, addr_gpa & PAGE_MASK, page->active, vcpu->kvm->splitpages->vmcounter);
 			needs_healing = true;
 		} else {
@@ -1164,13 +1164,7 @@ int isPageSplit(struct kvm_vcpu *vcpu, gva_t addr, ulong cr3) {
 				/* Check if it's a native, fully permissive mapping. */
 				if ((spte & (VMX_EPT_READABLE_MASK | VMX_EPT_WRITABLE_MASK | VMX_EPT_EXECUTABLE_MASK)) ==
 				    (VMX_EPT_READABLE_MASK | VMX_EPT_WRITABLE_MASK | VMX_EPT_EXECUTABLE_MASK)) {
-					printk(KERN_INFO "isPageSplit: auto-healing for bypassed EPT permissions on gva=%lx (native mapping found) vm:%x\n", addr, vcpu->kvm->splitpages->vmcounter);
-					needs_healing = true;
-				}
-			} else {
-				/* If the page is active but we can't find its SPTE, the MMU zapped an intermediate page. Heal it. */
-				if (page->active) {
-					printk(KERN_INFO "isPageSplit: auto-healing because SPTE not found for active hook gva=%lx vm:%x\n", addr, vcpu->kvm->splitpages->vmcounter);
+					printk_ratelimited(KERN_INFO "isPageSplit: auto-healing for bypassed EPT permissions on gva=%lx (native mapping found) vm:%x\n", addr, vcpu->kvm->splitpages->vmcounter);
 					needs_healing = true;
 				}
 			}
