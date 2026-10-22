@@ -211,19 +211,21 @@ void kvm_split_tlb_freepage(struct kvm *kvm, struct kvm_splitpage *page, bool lo
 	if (old_gva != 0 && log_destruction)
 		printk(KERN_INFO "split_tlb: Hook destroyed for GVA 0x%lx vm:%x\n", old_gva, kvm->splitpages->vmcounter);
 
-	if (old_gpa != 0)
+	if (old_gpa != 0) {
 		split_tlb_allow_thp(kvm, old_gpa);
-
-	/* 
-	 * The hook is permanently dying. We must flush the hardware TLBs 
-	 * to sever the guest's stale connection to the physical RAM before
-	 * returning it to the host's SLUB allocator.
-	 */
-	if (code)
+		/*
+		 * Invalidate (zap) the EPT translation for this GFN so hardware
+		 * can no longer translate any accesses to the physical code page,
+		 * and flush remote TLBs across all vCPUs.
+		 */
+		kvm_zap_gfn_range(kvm, old_gpa >> PAGE_SHIFT, (old_gpa >> PAGE_SHIFT) + 1);
 		kvm_flush_remote_tlbs(kvm);
+	} else if (code) {
+		kvm_flush_remote_tlbs(kvm);
+	}
 
 	if (code)
-		kfree(code);
+		free_page((unsigned long)code);
 }
 EXPORT_SYMBOL_GPL(kvm_split_tlb_freepage);
 
@@ -327,17 +329,15 @@ int split_tlb_setdatapage(struct kvm_vcpu *vcpu, gva_t gva, gva_t datagva, ulong
 		page = split_tlb_findpage_gva_cr3(vcpu->kvm,gva,cr3);
 	if (page == NULL) {
 		int i;
-		void *code = kmalloc(4096, GFP_KERNEL);
+		void *code = (void *)__get_free_page(GFP_KERNEL);
 
-		if (!code) {
-			if (code) kfree(code);
+		if (!code)
 			return 0;
-		}
 
 		translated = vcpu->arch.walk_mmu->gva_to_gpa(vcpu, vcpu->arch.walk_mmu, datagva&PAGE_MASK, access, &exception);
 		if (translated == INVALID_GPA) {
 			printk(KERN_WARNING "split:tlb_setdatapage gva:0x%lx gpa not found for data %d vm:%x\n",datagva,exception.error_code, vcpu->kvm->splitpages->vmcounter);
-			kfree(code);
+			free_page((unsigned long)code);
 			return 0;
 		}
 		r = kvm_read_guest(vcpu->kvm,translated,code,4096);
@@ -360,7 +360,7 @@ int split_tlb_setdatapage(struct kvm_vcpu *vcpu, gva_t gva, gva_t datagva, ulong
 
 		if (page == NULL) {
 			printk(KERN_WARNING "No more slots in the split page table vm:%x\n", vcpu->kvm->splitpages->vmcounter);
-			kfree(code);
+			free_page((unsigned long)code);
 			return 0;
 		}
 		printk(KERN_INFO "split:tlb_setdatapage cr3:0x%lx gva:0x%lx gpa:0x%llx code:0x%llx/0x%llx copy result:%d vm:%x\n",cr3,gva,gpa,(u64)page->codepage,virt_to_phys(page->codepage),r, vcpu->kvm->splitpages->vmcounter);
