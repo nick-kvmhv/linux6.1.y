@@ -21,6 +21,7 @@
 #include <kvm_emulate.h>
 #include "mmu.h"
 #include "x86.h"
+#include "mmu/spte.h"
 
 #include "winntstruct.h"
 
@@ -492,7 +493,8 @@ int split_tlb_activatepage(struct kvm_vcpu *vcpu, gva_t gva, ulong cr3) {
 	page->active = true;
 	sptep = split_tlb_findspte(vcpu,gfn,split_tlb_findspte_callback);
 	if (sptep!=NULL) {
-		u64 newspte = *sptep & ~(VMX_EPT_READABLE_MASK|VMX_EPT_WRITABLE_MASK);
+		u64 newspte = *sptep & ~(VMX_EPT_READABLE_MASK | VMX_EPT_WRITABLE_MASK | shadow_mmu_writable_mask);
+		newspte |= VMX_EPT_EXECUTABLE_MASK;
 		page->original_spte = *sptep;
 		newspte&=~PT64_BASE_ADDR_MASK;
 		newspte|=page->codeaddr&PT64_BASE_ADDR_MASK;
@@ -600,6 +602,7 @@ int split_tlb_restore_spte_atomic(struct kvm *kvms,gfn_t gfn,u64* sptep,hpa_t st
 		u64 newspte = *sptep;
 		if ((newspte&VMX_EPT_READABLE_MASK)==0||(newspte&VMX_EPT_EXECUTABLE_MASK)==0||(newspte&VMX_EPT_WRITABLE_MASK)==0) {
 			newspte|=VMX_EPT_READABLE_MASK|VMX_EPT_WRITABLE_MASK|VMX_EPT_EXECUTABLE_MASK;
+			newspte|=shadow_mmu_writable_mask;
 			newspte&=~PT64_BASE_ADDR_MASK;
 			newspte|=stepaddr & PT64_BASE_ADDR_MASK;
 			printk(KERN_WARNING "split_tlb_restore_spte_atomic: fixing spte 0%llx->0%llx for 0%llx vm:%x\n", *sptep, newspte, gfn<<PAGE_SHIFT, kvms->splitpages->vmcounter);
@@ -1041,7 +1044,7 @@ int split_tlb_flip_page(struct kvm_vcpu *vcpu, gpa_t gpa, struct kvm_splitpage* 
 				printk(KERN_WARNING "split_tlb_flip_page: sptep last 3 bits are 0 for gpa:0x%llx (gva 0x%lx) vm:%x\n",gpa,splitpage->gva,vcpu->kvm->splitpages->vmcounter);
 			}
 			//splitpage->codeaddr = stepaddr;
-			newspte&=~(VMX_EPT_WRITABLE_MASK|VMX_EPT_EXECUTABLE_MASK);
+			newspte&=~(VMX_EPT_WRITABLE_MASK | VMX_EPT_EXECUTABLE_MASK | shadow_mmu_writable_mask);
 			newspte|=VMX_EPT_READABLE_MASK;
 			newspte&=~PT64_BASE_ADDR_MASK;
 			newspte|=splitpage->original_spte&PT64_BASE_ADDR_MASK;
@@ -1081,7 +1084,7 @@ int split_tlb_flip_page(struct kvm_vcpu *vcpu, gpa_t gpa, struct kvm_splitpage* 
 			if ((newspte&(VMX_EPT_WRITABLE_MASK|VMX_EPT_EXECUTABLE_MASK|VMX_EPT_READABLE_MASK))==0) {
 				printk(KERN_WARNING "split_tlb_flip_page: sptep last 3 bits are 0 for gpa:0x%llx (gva 0x%lx) vm:%x\n",gpa,splitpage->gva,vcpu->kvm->splitpages->vmcounter);
 			}
-			newspte&=~(VMX_EPT_WRITABLE_MASK|VMX_EPT_READABLE_MASK);
+			newspte&=~(VMX_EPT_WRITABLE_MASK | VMX_EPT_READABLE_MASK | shadow_mmu_writable_mask);
 			newspte|=VMX_EPT_EXECUTABLE_MASK;
 			newspte&=~PT64_BASE_ADDR_MASK;
 			newspte|=codeaddrphys&PT64_BASE_ADDR_MASK;
@@ -1493,7 +1496,7 @@ int split_tlb_handle_mtf(struct kvm_vcpu *vcpu)
 		if (page && page->active) {
 			u64* sptep = split_tlb_findspte(vcpu, thrash_gpa >> PAGE_SHIFT, split_tlb_findspte_callback);
 			if (sptep) {
-				u64 newspte = *sptep & ~(VMX_EPT_READABLE_MASK | VMX_EPT_WRITABLE_MASK | VMX_EPT_EXECUTABLE_MASK);
+				u64 newspte = *sptep & ~(VMX_EPT_READABLE_MASK | VMX_EPT_WRITABLE_MASK | VMX_EPT_EXECUTABLE_MASK | shadow_mmu_writable_mask);
 				newspte |= VMX_EPT_EXECUTABLE_MASK;
 				newspte &= ~PT64_BASE_ADDR_MASK;
 				newspte |= page->codeaddr & PT64_BASE_ADDR_MASK;
@@ -1684,7 +1687,7 @@ int split_tlb_handle_ept_violation(struct kvm_vcpu *vcpu,gpa_t gpa,unsigned long
 					if (splitpage) {
 						u64* sptep = split_tlb_findspte(vcpu, gpa >> PAGE_SHIFT, split_tlb_findspte_callback);
 						if (sptep) {
-							u64 newspte = *sptep & ~(VMX_EPT_READABLE_MASK | VMX_EPT_WRITABLE_MASK | VMX_EPT_EXECUTABLE_MASK);
+							u64 newspte = *sptep & ~(VMX_EPT_READABLE_MASK | VMX_EPT_WRITABLE_MASK | VMX_EPT_EXECUTABLE_MASK | shadow_mmu_writable_mask);
 							newspte |= VMX_EPT_READABLE_MASK | VMX_EPT_EXECUTABLE_MASK;
 							newspte &= ~PT64_BASE_ADDR_MASK;
 							newspte |= splitpage->original_spte & PT64_BASE_ADDR_MASK;
