@@ -5778,6 +5778,14 @@ static int handle_ept_misconfig(struct kvm_vcpu *vcpu)
 		return kvm_emulate_instruction(vcpu, 0);
 	}
 
+	if (split_tlb_is_split_gpa_or_codeaddr(vcpu->kvm, gpa)) {
+		printk(KERN_WARNING "handle_ept_misconfig: zapping stale split translation for GPA 0x%llx vm:%x\n",
+		       gpa, vcpu->kvm->splitpages->vmcounter);
+		kvm_zap_gfn_range(vcpu->kvm, gpa >> PAGE_SHIFT, (gpa >> PAGE_SHIFT) + 1);
+		kvm_flush_remote_tlbs(vcpu->kvm);
+		return 1;
+	}
+
 	if (!is_guest_mode(vcpu) &&
 	    !kvm_io_bus_write(vcpu, KVM_FAST_MMIO_BUS, gpa, 0, NULL)) {
 		trace_kvm_fast_mmio(gpa);

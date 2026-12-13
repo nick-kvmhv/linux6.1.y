@@ -2864,7 +2864,7 @@ static int mmu_set_spte(struct kvm_vcpu *vcpu, struct kvm_memory_slot *slot,
 			page->active = true;
 		}
 		page->original_spte = spte;
-		spte &= ~(VMX_EPT_WRITABLE_MASK | VMX_EPT_EXECUTABLE_MASK); /* Leave READ intact! */
+		spte &= ~(VMX_EPT_WRITABLE_MASK | VMX_EPT_EXECUTABLE_MASK | shadow_mmu_writable_mask); /* Leave READ intact! */
 	}
 
 	if (*sptep == spte) {
@@ -3407,6 +3407,15 @@ static int fast_page_fault(struct kvm_vcpu *vcpu, struct kvm_page_fault *fault)
 		 * making the new SPTE writable, the check is wasteful.
 		 */
 		if (fault->write && is_mmu_writable_spte(spte)) {
+			/*
+			 * On EPT, setting write permission requires read permission
+			 * to also be present; Write without Read is architecturally
+			 * illegal and causes an EPT Misconfiguration.
+			 */
+			if (vcpu->arch.mmu->root_role.direct &&
+			    !(spte & VMX_EPT_READABLE_MASK))
+				break;
+
 			new_spte |= PT_WRITABLE_MASK;
 
 			/*
@@ -6126,6 +6135,7 @@ void kvm_zap_gfn_range(struct kvm *kvm, gfn_t gfn_start, gfn_t gfn_end)
 
 	write_unlock(&kvm->mmu_lock);
 }
+EXPORT_SYMBOL_GPL(kvm_zap_gfn_range);
 
 #include "mmu_tlbsplit_hooks.c"
 

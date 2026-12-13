@@ -58,6 +58,7 @@ struct kvm_splitpage {
 		bool pte_tracking_active;
 		u32 mtf_exits;
 		u32 unmapped_mtf_exits;
+		gpa_t suspended_gpa;
 };
 
 struct kvm_splitpages {
@@ -78,6 +79,7 @@ void split_init_debugfs(void);
 void split_shutdown_debugfs(void);
 
 struct kvm_splitpage* split_tlb_findpage(struct kvm *kvms,gpa_t gpa);
+bool split_tlb_is_split_gpa_or_codeaddr(struct kvm *kvms, gpa_t gpa);
 int split_tlb_activatepage(struct kvm_vcpu *vcpu, gva_t gva, ulong cr3);
 void split_tlb_invlpg(struct kvm_vcpu *vcpu, gva_t gva);
 int split_tlb_setdatapage(struct kvm_vcpu *vcpu, gva_t gva, gva_t datagva, ulong cr3);

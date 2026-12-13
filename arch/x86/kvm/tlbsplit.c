@@ -192,7 +192,10 @@ void kvm_split_tlb_freepage(struct kvm *kvm, struct kvm_splitpage *page, bool lo
 	if (page->gpa != 0) {
 		old_gpa = page->gpa;
 		page->gpa = 0;
+	} else if (page->suspended_gpa != 0) {
+		old_gpa = page->suspended_gpa;
 	}
+	page->suspended_gpa = 0;
 	old_gva = page->gva;
 	page->cr3 = 0;
 	page->pte_gpa = 0;
@@ -270,6 +273,31 @@ struct kvm_splitpage* split_tlb_findpage(struct kvm *kvms,gpa_t gpa) {
 		return NULL;
 }
 EXPORT_SYMBOL_GPL(split_tlb_findpage);
+
+bool split_tlb_is_split_gpa_or_codeaddr(struct kvm *kvms, gpa_t gpa) {
+	int i;
+	struct kvm_splitpage* found;
+	gpa_t pagestart = gpa & PAGE_MASK;
+
+	if (!kvms->splitpages)
+		return false;
+
+	spin_lock(&kvms->splitpages->track_lock);
+	for (i = 0; i < KVM_MAX_SPLIT_PAGES; i++) {
+		found = kvms->splitpages->pages + i;
+		if (found->codeaddr != 0) {
+			if (found->gpa == pagestart || found->suspended_gpa == pagestart ||
+			    (found->codeaddr & PT64_BASE_ADDR_MASK) == pagestart ||
+			    (found->original_spte & PT64_BASE_ADDR_MASK) == pagestart) {
+				spin_unlock(&kvms->splitpages->track_lock);
+				return true;
+			}
+		}
+	}
+	spin_unlock(&kvms->splitpages->track_lock);
+	return false;
+}
+EXPORT_SYMBOL_GPL(split_tlb_is_split_gpa_or_codeaddr);
 
 struct kvm_splitpage* split_tlb_findpage_gva_cr3(struct kvm *kvms, gva_t gva, ulong cr3) {
 	struct kvm_splitpage* found;
@@ -352,6 +380,7 @@ int split_tlb_setdatapage(struct kvm_vcpu *vcpu, gva_t gva, gva_t datagva, ulong
 				page->gpa = gpa&PAGE_MASK;
 				page->codepage = code;
 				page->codeaddr = virt_to_phys(code);
+				page->suspended_gpa = 0;
 				page->gva = gva & PAGE_MASK; /* Claim it atomically! */
 				break;
 			}
@@ -650,6 +679,10 @@ int split_tlb_restore_spte(struct kvm_vcpu *vcpu,gfn_t gfn,struct kvm_splitpage*
 unlockexit:	
 	
 	write_unlock(&vcpu->kvm->mmu_lock);
+	if (!result) {
+		kvm_zap_gfn_range(vcpu->kvm, gfn, gfn + 1);
+		kvm_flush_remote_tlbs(vcpu->kvm);
+	}
 	return result;
 }
 
@@ -998,6 +1031,7 @@ int split_tlb_flip_page(struct kvm_vcpu *vcpu, gpa_t gpa, struct kvm_splitpage* 
 			spin_lock(&vcpu->kvm->splitpages->track_lock);
 			if (splitpage->gpa != 0) {
 				old_gpa = splitpage->gpa;
+				splitpage->suspended_gpa = old_gpa;
 				splitpage->gpa = 0;
 			}
 			spin_unlock(&vcpu->kvm->splitpages->track_lock);
@@ -1529,6 +1563,7 @@ int split_tlb_handle_mtf(struct kvm_vcpu *vcpu)
 					spin_lock(&spages->track_lock);
 					if (spages->pages[i].active && spages->pages[i].gpa != 0) {
 						old_gpa = spages->pages[i].gpa;
+						spages->pages[i].suspended_gpa = old_gpa;
 						spages->pages[i].gpa = 0;
 					}
 					spin_unlock(&spages->track_lock);
@@ -1536,8 +1571,10 @@ int split_tlb_handle_mtf(struct kvm_vcpu *vcpu)
 					if (old_gpa != 0) {
 						printk(KERN_INFO "split_tlb: Hook for gva 0x%lx (GPA: 0x%llx, PTE GPA: 0x%llx, raw PTE: 0x%llx) suspended (Page unmapped via MTF natively) vm:%x\n",
 						       spages->pages[i].gva, old_gpa, spages->pages[i].pte_gpa, evaluated_pte, vcpu->kvm->splitpages->vmcounter);
-						if (split_tlb_restore_spte(vcpu, old_gpa >> PAGE_SHIFT, &spages->pages[i]))
-							split_tlb_allow_thp(vcpu->kvm, old_gpa);
+						split_tlb_restore_spte(vcpu, old_gpa >> PAGE_SHIFT, &spages->pages[i]);
+						split_tlb_allow_thp(vcpu->kvm, old_gpa);
+						kvm_zap_gfn_range(vcpu->kvm, old_gpa >> PAGE_SHIFT, (old_gpa >> PAGE_SHIFT) + 1);
+						kvm_flush_remote_tlbs(vcpu->kvm);
 					}
 
 					if (spages->pages[i].unmapped_mtf_exits <= KVM_SPLIT_UNMAPPED_MTF_LIMIT) {
