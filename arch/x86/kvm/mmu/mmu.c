@@ -1048,7 +1048,7 @@ static bool rmap_can_add(struct kvm_vcpu *vcpu)
 	return kvm_mmu_memory_cache_nr_free_objects(mc);
 }
 
-static void rmap_remove(struct kvm *kvm, u64 *spte)
+static void rmap_remove(struct kvm *kvm, u64 *spte, u64 old_spte)
 {
 	struct kvm_memslots *slots;
 	struct kvm_memory_slot *slot;
@@ -1067,7 +1067,22 @@ static void rmap_remove(struct kvm *kvm, u64 *spte)
 	slots = kvm_memslots_for_spte_role(kvm, sp->role);
 
 	slot = __gfn_to_memslot(slots, gfn);
+	if (unlikely(!slot)) {
+		pr_err("rmap_remove: missing slot for gfn 0x%llx level=%d old_spte=0x%llx spte=%p vm:%x\n",
+		       gfn, sp->role.level, old_spte, spte,
+		       kvm->splitpages ? kvm->splitpages->vmcounter : -1);
+		WARN_ON_ONCE(1);
+		return;
+	}
 	rmap_head = gfn_to_rmap(gfn, sp->role.level, slot);
+	if (unlikely(!rmap_head->val)) {
+		pr_err("rmap_remove: empty rmap (0->BUG avoided) gfn=0x%llx gpa=0x%llx level=%d idx=%d old_spte=0x%llx spte=%p slot=[0x%llx..0x%llx) vm:%x\n",
+		       gfn, gfn << PAGE_SHIFT, sp->role.level, spte_index(spte),
+		       old_spte, spte, slot->base_gfn, slot->base_gfn + slot->npages,
+		       kvm->splitpages ? kvm->splitpages->vmcounter : -1);
+		WARN_ON_ONCE(1);
+		return;
+	}
 
 	pte_list_remove(spte, rmap_head);
 }
@@ -1153,7 +1168,7 @@ static void drop_spte(struct kvm *kvm, u64 *sptep)
 	u64 old_spte = mmu_spte_clear_track_bits(kvm, sptep);
 
 	if (is_shadow_present_pte(old_spte))
-		rmap_remove(kvm, sptep);
+		rmap_remove(kvm, sptep, old_spte);
 }
 
 static void drop_large_spte(struct kvm *kvm, u64 *sptep, bool flush)

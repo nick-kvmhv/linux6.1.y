@@ -183,17 +183,20 @@ bool tlb_split_init(struct kvm *kvm) {
 
 void kvm_split_tlb_freepage(struct kvm *kvm, struct kvm_splitpage *page, bool log_destruction)
 {
-	gpa_t old_gpa = 0;
+	gpa_t active_gpa = 0;
+	gpa_t zap_gpa = 0;
 	gva_t old_gva = 0;
 	void *code;
 	split_tlb_unprotect_pte(kvm, page);
-	/* Drop the THP restriction if this page was ever activated */
+	/* Drop the THP restriction only if this page still holds an active GPA */
 	spin_lock(&kvm->splitpages->track_lock);
 	if (page->gpa != 0) {
-		old_gpa = page->gpa;
+		active_gpa = page->gpa;
+		zap_gpa = page->gpa;
 		page->gpa = 0;
 	} else if (page->suspended_gpa != 0) {
-		old_gpa = page->suspended_gpa;
+		/* THP was already re-allowed on suspend; only zap/flush stale EPT entries */
+		zap_gpa = page->suspended_gpa;
 	}
 	page->suspended_gpa = 0;
 	old_gva = page->gva;
@@ -214,14 +217,16 @@ void kvm_split_tlb_freepage(struct kvm *kvm, struct kvm_splitpage *page, bool lo
 	if (old_gva != 0 && log_destruction)
 		printk(KERN_INFO "split_tlb: Hook destroyed for GVA 0x%lx vm:%x\n", old_gva, kvm->splitpages->vmcounter);
 
-	if (old_gpa != 0) {
-		split_tlb_allow_thp(kvm, old_gpa);
+	if (active_gpa != 0)
+		split_tlb_allow_thp(kvm, active_gpa);
+
+	if (zap_gpa != 0) {
 		/*
 		 * Invalidate (zap) the EPT translation for this GFN so hardware
 		 * can no longer translate any accesses to the physical code page,
 		 * and flush remote TLBs across all vCPUs.
 		 */
-		kvm_zap_gfn_range(kvm, old_gpa >> PAGE_SHIFT, (old_gpa >> PAGE_SHIFT) + 1);
+		kvm_zap_gfn_range(kvm, zap_gpa >> PAGE_SHIFT, (zap_gpa >> PAGE_SHIFT) + 1);
 		kvm_flush_remote_tlbs(kvm);
 	} else if (code) {
 		kvm_flush_remote_tlbs(kvm);
@@ -389,6 +394,8 @@ int split_tlb_setdatapage(struct kvm_vcpu *vcpu, gva_t gva, gva_t datagva, ulong
 
 		if (page == NULL) {
 			printk(KERN_WARNING "No more slots in the split page table vm:%x\n", vcpu->kvm->splitpages->vmcounter);
+			if (gpa & PAGE_MASK)
+				split_tlb_allow_thp(vcpu->kvm, gpa & PAGE_MASK);
 			free_page((unsigned long)code);
 			return 0;
 		}
@@ -505,6 +512,7 @@ int split_tlb_activatepage(struct kvm_vcpu *vcpu, gva_t gva, ulong cr3) {
 	if (page->gpa != (gpa&PAGE_MASK)) {
 		old_gpa = page->gpa;
 		page->gpa = gpa&PAGE_MASK;
+		page->suspended_gpa = 0;
 		gpa_changed = true;
 	}
 	spin_unlock(&vcpu->kvm->splitpages->track_lock);
@@ -1069,10 +1077,11 @@ int split_tlb_flip_page(struct kvm_vcpu *vcpu, gpa_t gpa, struct kvm_splitpage* 
 			}
 		if (sptep!=NULL) {
 			u64 newspte = *sptep;
-			if (newspte==0) {
-				splitpage->original_spte&=~PT64_BASE_ADDR_MASK; // using zero address as an indicator to later restore it to 0
-				newspte = splitpage->original_spte;
-				printk(KERN_WARNING "split_tlb_flip_page: found zero spte(READ) for gva 0x%lx: gpa:0x%llx/0x%llx vm:%x\n",splitpage->gva, gpa,(u64)sptep,vcpu->kvm->splitpages->vmcounter);
+			if (!is_shadow_present_pte(newspte)) {
+				printk(KERN_WARNING "split_tlb_flip_page: non-present spte(READ) 0x%llx for gva 0x%lx: gpa:0x%llx vm:%x\n",
+				       newspte, splitpage->gva, gpa, vcpu->kvm->splitpages->vmcounter);
+				write_unlock(&vcpu->kvm->mmu_lock);
+				return 0;
 			}
 			if ((newspte&(VMX_EPT_WRITABLE_MASK|VMX_EPT_EXECUTABLE_MASK|VMX_EPT_READABLE_MASK))==0) {
 				printk(KERN_WARNING "split_tlb_flip_page: sptep last 3 bits are 0 for gpa:0x%llx (gva 0x%lx) vm:%x\n",gpa,splitpage->gva,vcpu->kvm->splitpages->vmcounter);
@@ -1110,10 +1119,11 @@ int split_tlb_flip_page(struct kvm_vcpu *vcpu, gpa_t gpa, struct kvm_splitpage* 
 		sptep = split_tlb_findspte(vcpu,gfn,split_tlb_findspte_callback);
 		if (sptep!=NULL) {
 			u64 newspte = *sptep;
-			if (newspte==0) {
-				splitpage->original_spte&=~PT64_BASE_ADDR_MASK; // using zero address as an indicator to later restore it to 0
-				newspte = splitpage->original_spte;
-				printk(KERN_WARNING "split_tlb_flip_page: found zero spte (EXEC) for gva 0x%lx: gpa:0x%llx/0x%llx vm:%x\n",splitpage->gva,gpa,(u64)sptep,vcpu->kvm->splitpages->vmcounter);
+			if (!is_shadow_present_pte(newspte)) {
+				printk(KERN_WARNING "split_tlb_flip_page: non-present spte(EXEC) 0x%llx for gva 0x%lx: gpa:0x%llx vm:%x\n",
+				       newspte, splitpage->gva, gpa, vcpu->kvm->splitpages->vmcounter);
+				write_unlock(&vcpu->kvm->mmu_lock);
+				return 0;
 			}
 			if ((newspte&(VMX_EPT_WRITABLE_MASK|VMX_EPT_EXECUTABLE_MASK|VMX_EPT_READABLE_MASK))==0) {
 				printk(KERN_WARNING "split_tlb_flip_page: sptep last 3 bits are 0 for gpa:0x%llx (gva 0x%lx) vm:%x\n",gpa,splitpage->gva,vcpu->kvm->splitpages->vmcounter);
@@ -1368,9 +1378,12 @@ int split_tlb_has_split_page(struct kvm *kvms, u64* sptep) {
 		if (found->active) {
 			if (pagehpa == found->codeaddr || pagehpa == (found->original_spte & PT64_BASE_ADDR_MASK)) {
 				if (found->original_spte & PT64_BASE_ADDR_MASK)
-				    *sptep = found->original_spte;
-				else
-				    *sptep = 0; //found->original_spte;
+					*sptep = found->original_spte;
+				/*
+				 * Never clear *sptep to 0 here directly: mmu_page_zap_pte()
+				 * must still see a present SPTE and call drop_spte() so the
+				 * rmap entry is properly removed.
+				 */
 				printk(KERN_WARNING "split_tlb_has_split_page: found page gva:0x%lx resetting to 0x%llx vm:%x\n",found->gva,*sptep,kvms->splitpages->vmcounter);
 
 				/* Force re-activation so we capture a potentially new Host PFN */
@@ -1404,19 +1417,15 @@ static void split_tlb_evaluate_hook(struct kvm_vcpu *vcpu, int i)
 		spin_lock(&spages->track_lock);
 		if (spages->pages[i].active && spages->pages[i].gpa != 0) {
 			old_gpa = spages->pages[i].gpa;
+			spages->pages[i].suspended_gpa = old_gpa;
+			spages->pages[i].gpa = 0;
 		}
 		spin_unlock(&spages->track_lock);
 
 		if (old_gpa != 0) {
 			printk(KERN_INFO "split_tlb: Hook for gva 0x%lx suspended via Flush (Unmapped) vm:%x\n", gva, vcpu->kvm->splitpages->vmcounter);
-			if (split_tlb_restore_spte(vcpu, old_gpa >> PAGE_SHIFT, &spages->pages[i]))
-				split_tlb_allow_thp(vcpu->kvm, old_gpa);
-
-			/* Now it's safely restored to RWX. We can drop the GPA anchor. */
-			spin_lock(&spages->track_lock);
-			if (spages->pages[i].gpa == old_gpa)
-				spages->pages[i].gpa = 0;
-			spin_unlock(&spages->track_lock);
+			split_tlb_restore_spte(vcpu, old_gpa >> PAGE_SHIFT, &spages->pages[i]);
+			split_tlb_allow_thp(vcpu->kvm, old_gpa);
 
 			/* If we had a tripwire on the old page table, remove it since it's dead */
 			if (spages->pages[i].pte_tracking_active)
@@ -1428,29 +1437,34 @@ static void split_tlb_evaluate_hook(struct kvm_vcpu *vcpu, int i)
 	/* The page is mapped in the OS. Calculate its exact physical address. */
 	exact_gpa = evaluated_pte & PT64_BASE_ADDR_MASK;
 
-	spin_lock(&spages->track_lock);
-	if (spages->pages[i].active) {
-		if (exact_gpa != spages->pages[i].gpa) {
-			old_gpa = spages->pages[i].gpa;
-			spages->pages[i].gpa = exact_gpa;
-		}
-	} else {
-		spages->pages[i].gpa = exact_gpa;
-		spages->pages[i].active = true;
-		spages->pages[i].unmapped_mtf_exits = 0;
-		old_gpa = -1ULL;
-	}
-	spin_unlock(&spages->track_lock);
+	{
+		bool was_active;
 
-	if (old_gpa != 0 && old_gpa != -1ULL) {
-		printk(KERN_INFO "split_tlb: Hook for gva 0x%lx relocated via Flush natively. Auto-healing to 0x%llx vm:%x\n", gva, exact_gpa, vcpu->kvm->splitpages->vmcounter);
-		split_tlb_allow_thp(vcpu->kvm, old_gpa);
-		split_tlb_shatter_thp(vcpu, exact_gpa);
-		kvm_zap_gfn_range(vcpu->kvm, exact_gpa >> PAGE_SHIFT, (exact_gpa >> PAGE_SHIFT) + 1);
-	} else if (old_gpa == -1ULL) {
-		printk(KERN_INFO "split_tlb: Suspended hook for gva 0x%lx returned via Flush. Auto-healing to 0x%llx vm:%x\n", gva, exact_gpa, vcpu->kvm->splitpages->vmcounter);
-		split_tlb_shatter_thp(vcpu, exact_gpa);
-		kvm_zap_gfn_range(vcpu->kvm, exact_gpa >> PAGE_SHIFT, (exact_gpa >> PAGE_SHIFT) + 1);
+		spin_lock(&spages->track_lock);
+		was_active = spages->pages[i].active;
+		old_gpa = spages->pages[i].gpa;
+		if (!was_active || old_gpa != exact_gpa) {
+			spages->pages[i].gpa = exact_gpa;
+			spages->pages[i].suspended_gpa = 0;
+			spages->pages[i].active = true;
+			if (!was_active)
+				spages->pages[i].unmapped_mtf_exits = 0;
+		}
+		spin_unlock(&spages->track_lock);
+
+		if (old_gpa != exact_gpa) {
+			if (was_active && old_gpa != 0)
+				printk(KERN_INFO "split_tlb: Hook for gva 0x%lx relocated via Flush natively. Auto-healing to 0x%llx vm:%x\n", gva, exact_gpa, vcpu->kvm->splitpages->vmcounter);
+			else
+				printk(KERN_INFO "split_tlb: Suspended hook for gva 0x%lx returned via Flush. Auto-healing to 0x%llx vm:%x\n", gva, exact_gpa, vcpu->kvm->splitpages->vmcounter);
+			if (old_gpa != 0)
+				split_tlb_allow_thp(vcpu->kvm, old_gpa);
+			split_tlb_shatter_thp(vcpu, exact_gpa);
+			kvm_zap_gfn_range(vcpu->kvm, exact_gpa >> PAGE_SHIFT, (exact_gpa >> PAGE_SHIFT) + 1);
+		} else if (!was_active) {
+			printk(KERN_INFO "split_tlb: Suspended hook for gva 0x%lx returned via Flush (same GPA 0x%llx) vm:%x\n", gva, exact_gpa, vcpu->kvm->splitpages->vmcounter);
+			kvm_zap_gfn_range(vcpu->kvm, exact_gpa >> PAGE_SHIFT, (exact_gpa >> PAGE_SHIFT) + 1);
+		}
 	}
 
 	/* Always ensure the EPT tripwire is locked onto the correct Page Table */
@@ -1600,23 +1614,25 @@ int split_tlb_handle_mtf(struct kvm_vcpu *vcpu)
 					
 					spin_lock(&spages->track_lock);
 					was_active = spages->pages[i].active;
-					if (!was_active) {
+					old_gpa = spages->pages[i].gpa;
+					if (!was_active || old_gpa != new_gpa) {
 						spages->pages[i].gpa = new_gpa;
+						spages->pages[i].suspended_gpa = 0;
 						spages->pages[i].active = true;
-					} else if (spages->pages[i].gpa != new_gpa) {
-						old_gpa = spages->pages[i].gpa;
-						spages->pages[i].gpa = new_gpa;
 					}
 					spin_unlock(&spages->track_lock);
 
-					if (!was_active) {
-						printk(KERN_INFO "split_tlb: Hook for gva 0x%lx reactivated at new GPA: 0x%llx via MTF vm:%x\n", spages->pages[i].gva, new_gpa, vcpu->kvm->splitpages->vmcounter);
+					if (old_gpa != new_gpa) {
+						if (!was_active)
+							printk(KERN_INFO "split_tlb: Hook for gva 0x%lx reactivated at new GPA: 0x%llx via MTF vm:%x\n", spages->pages[i].gva, new_gpa, vcpu->kvm->splitpages->vmcounter);
+						else
+							printk(KERN_INFO "split_tlb: Hook for gva 0x%lx relocated to new GPA: 0x%llx via MTF natively vm:%x\n", spages->pages[i].gva, new_gpa, vcpu->kvm->splitpages->vmcounter);
+						if (old_gpa != 0)
+							split_tlb_allow_thp(vcpu->kvm, old_gpa);
 						split_tlb_shatter_thp(vcpu, new_gpa);
 						kvm_zap_gfn_range(vcpu->kvm, new_gpa >> PAGE_SHIFT, (new_gpa >> PAGE_SHIFT) + 1);
-					} else if (old_gpa != 0) {
-						printk(KERN_INFO "split_tlb: Hook for gva 0x%lx relocated to new GPA: 0x%llx via MTF natively vm:%x\n", spages->pages[i].gva, new_gpa, vcpu->kvm->splitpages->vmcounter);
-						split_tlb_allow_thp(vcpu->kvm, old_gpa);
-						split_tlb_shatter_thp(vcpu, new_gpa);
+					} else if (!was_active) {
+						printk(KERN_INFO "split_tlb: Hook for gva 0x%lx reactivated at same GPA: 0x%llx via MTF vm:%x\n", spages->pages[i].gva, new_gpa, vcpu->kvm->splitpages->vmcounter);
 						kvm_zap_gfn_range(vcpu->kvm, new_gpa >> PAGE_SHIFT, (new_gpa >> PAGE_SHIFT) + 1);
 					}
 					
